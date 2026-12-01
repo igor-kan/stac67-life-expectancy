@@ -1,0 +1,223 @@
+---
+title: "STAC67: Life expectancy - Group 4"
+author: "Debmita Majumdar, Elena Osipyan, Nethanel Reta, Igor Zakhidov"
+date: "2026-12-01"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_depth: 3
+    df_print: kable # table format
+  pdf_document:
+    toc: true
+    number_sections: true
+    df_print: kable
+  # presentation  
+  beamer_presentation: 
+    toc: true 
+    
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+
+
+```{r, include=FALSE}
+df <- read.csv("life_expectancy_2014.csv")
+
+variables <- c(
+  "life_expectancy",
+  "polio",
+  "diphtheria",
+  "schooling",
+  "status"
+)
+
+colSums(is.na(df[variables]))
+
+
+df_clean <- df[complete.cases(df[variables]), ]
+
+nrow(df_clean)
+table(df_clean$status)
+```
+
+
+```{r, include=FALSE}
+
+developed <- subset(df_clean, status == "Developed")
+developing <- subset(df_clean, status == "Developing")
+
+# Check the number of countries in each group
+nrow(developed)
+nrow(developing)
+
+# Check the variables
+names(df)
+
+```
+## Development Status Comparison
+
+```{r, include=FALSE}
+
+# Polio regression for developed countries
+polio_dev <- lm(life_expectancy ~ polio, data = developed)
+
+# Polio regression for developing countries
+polio_deving <- lm(life_expectancy ~ polio, data = developing)
+
+# Display R-squared values
+summary(polio_dev)$r.squared
+summary(polio_deving)$r.squared
+```
+Polio coverage explained almost none of the variation in life expectancy in developed countries (R² = 0.00017), compared to 15.09% in developing countries (R² = 0.15094). This suggests a stronger relationship in developing countries, though it does not necessarily imply causation.
+
+
+### Diphtheria and Schooling
+```{r, include=FALSE}
+
+# Diphtheria regression
+dip_dev <- lm(life_expectancy ~ diphtheria, data = developed)
+dip_deving <- lm(life_expectancy ~ diphtheria, data = developing)
+
+# Display R-squared values
+summary(dip_dev)$r.squared
+summary(dip_deving)$r.squared
+
+# Schooling regression
+school_dev <- lm(life_expectancy ~ schooling, data = developed)
+school_deving <- lm(life_expectancy ~ schooling, data = developing)
+
+# Display R-squared values
+summary(school_dev)$r.squared
+summary(school_deving)$r.squared
+
+```
+
+Diphtheria coverage explained almost none of the variation in life expectancy in developed countries, compared to 12.17% in developing countries. Schooling showed a stronger relationship in both groups, explaining 8.74% of the variation in developed countries and 58.29% in developing countries.
+
+### Regression Slope Comparison
+
+
+```{r}
+
+# Compare slopes for all three predictors
+slope_results <- data.frame(
+  Predictor = c("Polio", "Diphtheria", "Schooling"),
+  Developed = c(
+    coef(polio_dev)[2],
+    coef(dip_dev)[2],
+    coef(school_dev)[2]
+  ),
+  Developing = c(
+    coef(polio_deving)[2],
+    coef(dip_deving)[2],
+    coef(school_deving)[2]
+  )
+)
+
+print(slope_results)
+
+```
+
+Polio and diphtheria coverage had a stronger positive relationship with life expectancy in developing countries but showed little relationship in developed countries. Schooling was positively related to life expectancy in both groups, with each additional year of schooling associated with approximately 0.76 additional years of life expectancy in developed countries and 2.31 years in developing countries.
+
+### Data Quality and Missing Values
+
+```{r, include=FALSE}
+
+# Check missing values in the original dataset
+colSums(is.na(df[variables]))
+
+# Check missing values in the cleaned dataset
+colSums(is.na(df_clean[variables]))
+
+```
+
+```{r, include=FALSE}
+# Summary statistics
+summary(df_clean[variables])
+```
+
+```{r, include=FALSE}
+
+# 5 countries with the lowest polio coverage
+head(
+  df_clean[order(df_clean$polio),
+           c("country", "status", "polio")],
+  5
+)
+
+# 5 countries with the lowest diphtheria coverage
+head(
+  df_clean[order(df_clean$diphtheria),
+           c("country", "status", "diphtheria")],
+  5
+)
+
+# 5 countries with the lowest schooling
+head(
+  df_clean[order(df_clean$schooling),
+           c("country", "status", "schooling")],
+  5
+)
+
+# 5 countries with the highest schooling
+head(
+  df_clean[order(-df_clean$schooling),
+           c("country", "status", "schooling")],
+  5
+)
+
+```
+
+Of the original 183 countries, 10 had missing schooling values, leaving 173 countries for our analysis. Some developing countries had unusually low immunization rates, such as Equatorial Guinea, with a diphtheria coverage of 2%. Schooling ranged from 4.9 years in South Sudan to 20.4 years in Australia. These extreme values were retained for the initial analysis, although their accuracy has not been independently verified.
+
+### Scatterplots by Development Status
+
+```{r, warning=FALSE, message=FALSE}
+library(ggplot2)
+
+ggplot(df_clean, aes(x = polio,
+                    y = life_expectancy,
+                    color = status)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Life Expectancy vs. Polio Coverage",
+    x = "Polio Coverage (%)",
+    y = "Life Expectancy (Years)",
+    color = "Development Status"
+  ) +
+  theme_minimal()
+```
+```{r, warning=FALSE, message=FALSE}
+ggplot(df_clean, aes(x = diphtheria,
+                    y = life_expectancy,
+                    color = status)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Life Expectancy vs. Diphtheria Coverage",
+    x = "Diphtheria Coverage (%)",
+    y = "Life Expectancy (Years)",
+    color = "Development Status"
+  ) +
+  theme_minimal()
+```
+```{r, warning=FALSE, message=FALSE}
+ggplot(df_clean, aes(x = schooling,
+                    y = life_expectancy,
+                    color = status)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Life Expectancy vs. Schooling",
+    x = "Schooling (Years)",
+    y = "Life Expectancy (Years)",
+    color = "Development Status"
+  ) +
+  theme_minimal()
+```
+
