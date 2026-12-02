@@ -1,0 +1,826 @@
+---
+title: "STAC67 Case Study Project: Life Expectancy - Group 4"
+author: "Debmita Majumdar, Elena Osipyan, Nethanel Reta, Igor Zakhidov"
+date: "December 1, 2026"
+output:
+  pdf_document:
+    fig_caption: true
+    number_sections: false
+    df_print: kable
+fontsize: 10pt
+geometry: margin=0.5in
+header-includes:
+  - \usepackage[labelfont=bf]{caption}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{placeins}
+  - |
+    \makeatletter
+    \renewcommand{\@maketitle}{%
+      \begin{center}
+      {\large\bfseries \@title \par}\vspace{0.3em}
+      {\small \@author \par}\vspace{0.15em}
+      {\small \@date \par}
+      \end{center}\vspace{0.4em}}
+    \makeatother
+---
+
+
+```{r setup, include=FALSE}
+# no  code and warning messages visible
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.pos = "!htbp", out.width = "100%", dpi = 200
+)
+# table cleanup
+options(knitr.kable.NA = "---")
+
+library(ggplot2) # mandatory!
+library(car)#vif, crplots, levenetest
+library(leaps)# regsubsets
+library(MASS) # box cox
+library(knitr) # knitr w/ kable
+library(gridExtra) # for grid layout of ggplot2
+library(countrycode) # World Bank region lookup for diagnostics
+
+library(lmtest)# bptest, dwtest
+library(sandwich) # vcovCL, cluster-robust standard errors
+
+# rng seed
+set.seed(4)
+
+# set ggplot2 theme to minimal with a 10pt font size
+theme_set(theme_minimal(base_size = 10))
+
+# category colors consistent throughout report and checkpoint
+cols <- c("Developed" = "darkcyan", "Developing" = "orange")
+
+```
+
+
+```{r, include=FALSE}
+df <- read.csv("life_expectancy_2014.csv")
+
+variables <- c(
+  "life_expectancy",
+  "polio",
+  "diphtheria",
+  "schooling",
+  "status"
+)
+
+colSums(is.na(df[variables]))
+
+
+df_clean <- df[complete.cases(df[variables]), ]
+rownames(df_clean) <- df_clean$country
+
+# our baseline is developing = 0 , and developed = 1 (Kutner; Lectures)
+df_clean$status <- factor(df_clean$status, levels = c("Developing", "Developed"))
+df_clean$status_plot <- factor(df_clean$status, levels = c("Developed", "Developing"))
+# World Bank region lookup for diagnostics
+df_clean$region <- factor(countrycode(df_clean$country, "country.name", "region"))
+df_clean$region_short <- factor(
+   df_clean$region,
+   labels = c("EAP", "ECA", "LAC", "MENA", "NAm", "SA", "SSA")
+)
+developed <- subset(df_clean, status == "Developed")
+developing <- subset(df_clean, status == "Developing")
+
+nrow(df_clean)
+n <- nrow(df_clean)
+table(df_clean$status)
+
+# Check the number of countries in each group
+nrow(developed)
+nrow(developing)
+
+# Check the variables
+names(df)
+
+```
+
+```{r models-setup, include=FALSE}
+# models, section 2
+m0 <- lm(life_expectancy ~ polio + diphtheria, data = df_clean)
+m1 <- lm(life_expectancy ~ polio + diphtheria + schooling, data = df_clean)
+m2 <- lm(life_expectancy ~ schooling + status, data = df_clean)
+m3a <- lm(life_expectancy ~ polio + schooling + status, data = df_clean)
+m3 <- lm(life_expectancy ~ polio + diphtheria + schooling + status, data = df_clean)
+m3_sch <- lm(life_expectancy ~ polio + diphtheria + schooling * status, data = df_clean)
+m3_int <- lm(life_expectancy ~ (polio + diphtheria + schooling) * status, data = df_clean)
+m_quad <- lm(life_expectancy ~ polio + diphtheria + schooling + I(schooling^2) + status, data = df_clean)
+m7_hiv <- lm(life_expectancy ~ polio + diphtheria + schooling + log(hiv_aids) + status, data = df_clean)
+
+# m3 residuals and influence
+e <- resid(m3)
+fit <- fitted(m3)
+ti <- rstudent(m3)
+hii <- hatvalues(m3)
+cd <- cooks.distance(m3)
+p_k <- length(coef(m3))
+bonf <- qt(1 - 0.05 /(2*n), n - p_k - 1)
+lev_cut <- 2 * p_k / n
+cook_cut <- 4 / n
+
+# wls and Brown-Forsythe using levenetest
+sd_fn <- lm(abs(e) ~ fit)
+m3_wls <- lm(formula(m3), data = df_clean, weights = 1 / fitted(sd_fn)^2)
+wr <- weighted.residuals(m3_wls)
+
+fit_grp <- factor(fit >= median(fit), labels = c("Low", "High"))
+wls_grp <- factor(fitted(m3_wls) >= median(fitted(m3_wls)), labels = c("Low", "High"))
+bf_ols <- leveneTest(e ~ fit_grp, center = median)
+bf_wls <- leveneTest(wr ~ wls_grp, center = median)
+bf_st <- leveneTest(e ~ df_clean$status, center = median)
+
+# PRESSp and 10-fold CV
+calc_press <- function(m) {
+  sum((resid(m) / (1 - hatvalues(m)))^2)
+}
+calc_loocv <- function(m) {
+  sqrt(calc_press(m) / nobs(m))
+}
+calc_cv10 <- function(f, k = 10, reps = 20) {
+  mean(replicate(reps, {
+    folds <- sample(rep(1:k, length.out = n))
+    sqrt(mean(sapply(1:k, function(j) {
+      fit_j <- lm(f, data = df_clean[folds != j, ])
+      mean((df_clean$life_expectancy[folds == j] - predict(fit_j, df_clean[folds == j, ]))^2)
+    })))
+  }))
+}
+```
+
+
+# 1. Introduction 
+As we've learned in this course, the 2014 dataset from the WHO Global Health Observatory and UN data (1) covers 183 countries and enables us to tackle the following research question: *To what extent do childhood immunization coverage (polio and diphtheria), expected years of schooling, and development status explain cross-country variation in life expectancy at birth in 2014, and does the relationship differ between developed and developing countries?* This matters greatly for global health policy to efficiently allocate limited resources to target specific immunization programs and/or distribute investments more broadly for socioeconomic purposes. The analysis uses five variables: `life_expectancy` (the response, years at birth), `polio` and `diphtheria` (% of 1-year-olds immunized), `schooling` (expected years of schooling), and `status` (`Developed` vs. `Developing`).
+
+## Development Status Comparison
+For the resulting cleaned sample `life_expectancy` spans 48.1 to 89.0 years (mean 71.6, median 73.8, SD 8.43, IQR 11.1) with developed countries averaging 81.3 years (16.5 years of schooling) versus 69.7 years (12.2 years of schooling) for developing countries.
+
+```{r, include=FALSE}
+
+# Polio regression for developed countries
+polio_developed <- lm(life_expectancy ~ polio, data = developed)
+
+# Polio regression for developing countries
+polio_developing <- lm(life_expectancy ~ polio, data = developing)
+
+# Display R-squared values
+summary(polio_developed)$r.squared
+summary(polio_developing)$r.squared
+```
+
+Polio coverage explained almost none of the variation in life expectancy in developed countries (R² = 0.00017), compared to 15.09% in developing countries (R² = 0.15094). This suggests a stronger relationship in developing countries, though it does not necessarily imply causation.
+
+### Diphtheria and Schooling
+```{r, include=FALSE}
+
+# Diphtheria regression
+dip_developed <- lm(life_expectancy ~ diphtheria, data = developed)
+dip_developing <- lm(life_expectancy ~ diphtheria, data = developing)
+
+# Display R-squared values
+summary(dip_developed)$r.squared
+summary(dip_developing)$r.squared
+
+# Schooling regression
+school_developed <- lm(life_expectancy ~ schooling, data = developed)
+school_developing <- lm(life_expectancy ~ schooling, data = developing)
+
+# Display R-squared values
+summary(school_developed)$r.squared
+summary(school_developing)$r.squared
+
+```
+
+Diphtheria coverage explained almost none of the variation in life expectancy in developed countries, compared to 12.17% in developing countries. Schooling showed a stronger relationship in both groups, explaining 8.74% of the variation in developed countries and 58.29% in developing countries.
+
+### Regression Slope Comparison
+
+```{r tab-biv}
+# Compare slopes for all three predictors
+
+# Table 1 with group means, slopes, and R^2
+biv_tbl <- data.frame(
+  Predictor = c("Polio (%)", "Diphtheria (%)", "Schooling (years)"),
+  Mean_Developed = c(mean(developed$polio), mean(developed$diphtheria), mean(developed$schooling)),
+  Mean_Developing = c(mean(developing$polio), mean(developing$diphtheria), mean(developing$schooling)),
+  Slope_Developed = c(coef(polio_developed)[2], coef(dip_developed)[2], coef(school_developed)[2]),
+  R2_Developed = c(summary(polio_developed)$r.squared, summary(dip_developed)$r.squared, summary(school_developed)$r.squared),
+  Slope_Developing = c(coef(polio_developing)[2], coef(dip_developing)[2], coef(school_developing)[2]),
+  R2_Developing = c(summary(polio_developing)$r.squared, summary(dip_developing)$r.squared, summary(school_developing)$r.squared)
+)
+
+kable(
+  biv_tbl,
+  digits = 3,
+  booktabs = TRUE,
+  row.names = FALSE,
+  col.names = c("Predictor", "Mean (Developed)", "Mean (Developing)",
+                "Slope (Developed)", "R2 (Developed)", "Slope (Developing)", "R2 (Developing)"),
+  caption = "Within-group means and bivariate ordinary least squares (OLS) fits by development status (n = 173)."
+)
+```
+
+Polio and diphtheria coverage (which are strongly correlated with each other, $r = 0.80$) had a stronger positive relationship with life expectancy in developing countries but showed little relationship in developed countries. Schooling was positively related to life expectancy in both groups, with each additional year of schooling associated with approximately 0.76 additional years of life expectancy in developed countries and 2.31 years in developing countries, which motivates testing a `schooling * status` interaction.
+
+
+### Data Quality and Missing Values
+
+```{r, include=FALSE}
+
+# Check missing values in the original dataset
+colSums(is.na(df[variables]))
+
+# Check missing values in the cleaned dataset
+colSums(is.na(df_clean[variables]))
+
+```
+
+```{r, include=FALSE}
+# Summary statistics
+summary(df_clean[variables])
+```
+
+```{r, include=FALSE}
+
+# 5 countries with the lowest polio coverage
+head(
+  df_clean[order(df_clean$polio),
+           c("country", "status", "polio")],
+  5
+)
+
+# 5 countries with the lowest diphtheria coverage
+head(
+  df_clean[order(df_clean$diphtheria),
+           c("country", "status", "diphtheria")],
+  5
+)
+
+# 5 countries with the lowest schooling
+head(
+  df_clean[order(df_clean$schooling),
+           c("country", "status", "schooling")],
+  5
+)
+
+# 5 countries with the highest schooling
+head(
+  df_clean[order(-df_clean$schooling),
+           c("country", "status", "schooling")],
+  5
+)
+
+```
+
+Of the original 183 countries, 10 had missing schooling values (3 developed and 7 developing), leaving 173 countries (29 developed, 144 developing) for our analysis. Further, `income_composition` was excluded since it is a Human Development Index (HDI) component incorporating life expectancy, and `bmi`, which typically ranges from 18 to 32 $\text{kg/m}^2$, was excluded for having many implausible values ranging from 2 to 77. Some developing countries had unusually low immunization rates, such as Equatorial Guinea, with a diphtheria coverage of 2%. Schooling ranged from 4.9 years in South Sudan to 20.4 years in Australia. These extreme values were retained for the initial analysis, although their accuracy has not been independently verified.
+
+### Scatterplots by Development Status
+
+```{r fig-eda, fig.pos="H", fig.width=10.5, fig.height=2.8, fig.cap="Life expectancy vs. each predictor (n = 173), colored by development status (dark cyan: Developed; orange: Developing; solid: within-group OLS; dashed: pooled OLS)."}
+p1 <- ggplot(df_clean, aes(x = polio, y = life_expectancy, color = status_plot)) +
+  geom_point(alpha = 0.75, size = 1.25) +
+  geom_smooth(aes(group = 1), method = "lm", se = FALSE, color = "black", linetype = "dashed", linewidth = 0.55) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.85) +
+  scale_color_manual(values = cols, name = "Development Status") +
+  labs(title = "Polio", x = "Polio coverage (%)", y = "Life expectancy (years)") +
+  theme(legend.position = "bottom")
+
+p2 <- ggplot(df_clean, aes(x = diphtheria, y = life_expectancy, color = status_plot)) +
+  geom_point(alpha = 0.75, size = 1.25) +
+  geom_smooth(aes(group = 1), method = "lm", se = FALSE, color = "black", linetype = "dashed", linewidth = 0.55) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.85) +
+  scale_color_manual(values = cols, name = "Development Status") +
+  labs(title = "Diphtheria", x = "Diphtheria coverage (%)", y = NULL) +
+  theme(legend.position = "bottom")
+
+p3 <- ggplot(df_clean, aes(x = schooling, y = life_expectancy, color = status_plot)) +
+  geom_point(alpha = 0.75, size = 1.25) +
+  geom_smooth(aes(group = 1), method = "lm", se = FALSE, color = "black", linetype = "dashed", linewidth = 0.55) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 0.85) +
+  scale_color_manual(values = cols, name = "Development Status") +
+  labs(title = "Schooling", x = "Expected schooling (years)", y = NULL) +
+  theme(legend.position = "bottom")
+
+grid.arrange(p1, p2, p3, ncol = 3)
+```
+
+```{r compute, include=FALSE}
+#formatting helpers for inline numbers
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d)
+fp <- function(x) {
+  if (x < 1e-4) "< 0.0001" else if (x < 0.01) sprintf("= %.4f", x)
+  else sprintf("= %.3f", x)
+}
+lst <- function(x) if (length(x) == 0) "none" else paste(x, collapse = ", ")
+skew <- function(x) { d <- x - mean(x); mean(d^3) / mean(d^2)^1.5 }
+
+m3 <- lm(life_expectancy ~ polio + diphtheria + schooling + status,
+         data = df_clean)
+s3 <- summary(m3)
+n <- nobs(m3); p <- length(coef(m3))
+cf <- s3$coefficients; se <- cf[, "Std. Error"]
+e <- resid(m3); fit <- fitted(m3)
+ti <- rstudent(m3); hii <- hatvalues(m3); cd <- cooks.distance(m3)
+dff <- dffits(m3); dfb <- dfbetas(m3)
+n_developed <- sum(df_clean$status == "Developed")
+n_developing <- sum(df_clean$status == "Developing")
+n_miss_school <- sum(is.na(df$schooling))
+
+#partial f test for adding a squared term
+quad_p <- function(term) {
+  m <- update(m3, as.formula(paste(". ~ . + I(", term, "^2)")))
+  anova(m3, m)[2, "Pr(>F)"]
+}
+p_sq_school <- quad_p("schooling")
+p_sq_polio <- quad_p("polio")
+p_sq_diph <- quad_p("diphtheria")
+df_hi <- df_clean[df_clean$polio >= 20, ]
+n_low_polio <- sum(df_clean$polio < 20)
+m3_hi_sq <- lm(update(formula(m3), . ~ . + I(polio^2)), data = df_hi)
+p_sq_hi <- summary(m3_hi_sq)$coefficients["I(polio^2)", "Pr(>|t|)"]
+
+m_int <- lm(life_expectancy ~ (polio + diphtheria + schooling) * status,
+            data = df_clean)
+a_int <- anova(m3, m_int)
+
+tert <- cut(fit, quantile(fit, 0:3 / 3), include.lowest = TRUE,
+            labels = c("low", "middle", "high"))
+mean_tert <- tapply(e, tert, mean)
+sd_tert <- tapply(e, tert, sd)
+
+dw <- dwtest(m3)
+reg_aov <- anova(lm(e ~ region, data = df_clean))
+eta2 <- reg_aov$`Sum Sq`[1] / sum(reg_aov$`Sum Sq`)
+sd_status <- tapply(e, df_clean$status, sd)
+
+sw <- shapiro.test(e)
+within1 <- mean(abs(e) <= s3$sigma)
+within2 <- mean(abs(e) <= 2 * s3$sigma)
+lowest <- sort(ti)[1:2]
+
+bp <- bptest(m3)
+bf <- leveneTest(e ~ status, data = data.frame(e = e, status = df_clean$status),
+                 center = median)
+
+#wls check: sd function from regressing |e| on fitted values
+sd_fit <- lm(abs(e) ~ fit)
+sd_hat <- pmax(fitted(sd_fit), 0.1)
+w <- 1 / sd_hat^2
+m3_w <- lm(formula(m3), data = df_clean, weights = w)
+wr <- weighted.residuals(m3_w)
+bf_tert <- leveneTest(e ~ tert, data = data.frame(e = e, tert = tert), center = median)
+bf_tert_w <- leveneTest(wr ~ tert, data = data.frame(wr = wr, tert = tert), center = median)
+cf_w <- summary(m3_w)$coefficients
+
+vifs <- vif(m3)
+r_pd <- cor(df_clean$polio, df_clean$diphtheria)
+
+bonf <- qt(1 - 0.05 / (2 * n), n - p - 1)
+lev_cut <- 2 * p / n
+cook_cut <- 4 / n
+dffits_cut <- 2 * sqrt(p / n)
+dfbeta_cut <- 2 / sqrt(n)
+out_bonf <- names(ti)[abs(ti) > bonf]
+hi_lev <- names(hii)[hii > lev_cut]
+hi_lev_lowp <- sum(df_clean[hi_lev, "polio"] < 20)
+infl <- names(cd)[cd > cook_cut]
+big_dffits <- names(dff)[abs(dff) > dffits_cut]
+max_dfb <- max(abs(dfb[, c("schooling", "statusDeveloped")]))
+dfb_school <- names(which(abs(dfb[, "schooling"]) > dfbeta_cut))
+dfb_status <- names(which(abs(dfb[, "statusDeveloped"]) > dfbeta_cut))
+
+df_noinfl <- df_clean[!rownames(df_clean) %in% infl, ]
+m3_noinfl <- lm(formula(m3), data = df_noinfl)
+sens <- data.frame(All = coef(m3), Without = coef(m3_noinfl))
+sens$Change <- sens$Without - sens$All
+sens$ChangeSE <- sens$Change / se
+rownames(sens) <- c("Intercept", "Polio", "Diphtheria", "Schooling",
+                    "Status (Developed)")
+
+#exact leave-one-out errors via press
+loo_err <- e / (1 - hii)
+rmse_loo <- sqrt(mean(loo_err^2))
+sst <- sum((df_clean$life_expectancy - mean(df_clean$life_expectancy))^2)
+pred_r2 <- 1 - sum(loo_err^2) / sst
+
+#box-cox estimate and 95% interval
+bc_fit <- function(m) {
+  b <- boxcox(m, lambda = seq(0, 4.5, by = 0.01), plotit = FALSE)
+  lam <- b$x[which.max(b$y)]
+  ci <- range(b$x[b$y > max(b$y) - qchisq(0.95, 1) / 2])
+  c(lam = lam, lo = ci[1], hi = ci[2])
+}
+bc <- bc_fit(m3)
+diag_row <- function(lambda) {
+  dd <- df_clean; dd$yt <- dd$life_expectancy^lambda
+  m <- lm(yt ~ polio + diphtheria + schooling + status, data = dd)
+  r <- resid(m); h <- hatvalues(m)
+  loo_y <- pmax(dd$yt - r / (1 - h), 0)^(1 / lambda) #back-transform to years
+  c(Shapiro = shapiro.test(r)$p.value, Skewness = skew(r),
+    BP = bptest(m)$p.value, NCook = sum(cooks.distance(m) > 4 / n),
+    LOOCV = sqrt(mean((dd$life_expectancy - loo_y)^2)))
+}
+bc_tab <- rbind(diag_row(1), diag_row(2), diag_row(bc["lam"]))
+rownames(bc_tab) <- c("$y$ (original)", "$y^2$",
+                      paste0("$y^{", fmt(bc["lam"]), "}$ ($\\hat\\lambda$)"))
+
+df_sq <- df_clean; df_sq$y2 <- df_sq$life_expectancy^2
+m_sq <- lm(y2 ~ polio + diphtheria + schooling + status, data = df_sq)
+cf_sq <- summary(m_sq)$coefficients
+ybar <- mean(df_clean$life_expectancy)
+
+#four largest shortfalls
+worst4 <- names(sort(loo_err))[1:4]
+df_no4 <- df_clean[!rownames(df_clean) %in% worst4, ]
+bc_no4 <- bc_fit(lm(formula(m3), data = df_no4))
+
+m3_reg <- update(m3, . ~ . + region)
+a_reg <- anova(m3, m3_reg)
+s_reg <- summary(m3_reg)
+cf_reg <- s_reg$coefficients
+cl_se <- sqrt(diag(vcovCL(m3, cluster = ~ region)))
+
+#predict each region from a model fit to the other regions
+loro_pred <- numeric(n)
+for (r in levels(df_clean$region)) {
+  idx <- df_clean$region == r
+  m_r <- lm(formula(m3), data = df_clean[!idx, ])
+  loro_pred[idx] <- predict(m_r, newdata = df_clean[idx, ])
+}
+loro_err <- df_clean$life_expectancy - loro_pred
+rmse_loro <- sqrt(mean(loro_err^2))
+rmse_reg <- tapply(loro_err, df_clean$region, function(x) sqrt(mean(x^2)))
+ssa <- "Sub-Saharan Africa"
+bias_ssa <- mean(loro_err[df_clean$region == ssa])
+
+cands <- list(
+  A = life_expectancy ~ polio + diphtheria + status,
+  B = life_expectancy ~ schooling,
+  C = life_expectancy ~ schooling + status,
+  D = life_expectancy ~ polio + schooling + status,
+  E = life_expectancy ~ polio + diphtheria + schooling + status,
+  F = life_expectancy ~ polio + diphtheria + schooling + status + I(polio^2),
+  G = life_expectancy ~ (polio + diphtheria + schooling) * status)
+fits <- lapply(cands, lm, data = df_clean)
+loo_rmse <- function(m) sqrt(mean((resid(m) / (1 - hatvalues(m)))^2))
+aic <- sapply(fits, AIC); bic <- sapply(fits, BIC)
+val_tab <- data.frame(
+  Model = c("Polio + diphtheria + status", "Schooling only",
+            "Schooling + status", "Our model without diphtheria",
+            "Our model", "Our model + polio squared",
+            "Our model with status interactions"),
+  AdjR2 = sapply(fits, function(m) summary(m)$adj.r.squared),
+  dAIC = aic - min(aic), dBIC = bic - min(bic),
+  LOOCV = sapply(fits, loo_rmse))
+
+#repeated 10-fold cv, folds stratified by status
+kfold_rmse <- function(f, k = 10, reps = 100) {
+  y <- df_clean$life_expectancy
+  replicate(reps, {
+    folds <- integer(n)
+    for (g in levels(df_clean$status)) {
+      idx <- which(df_clean$status == g)
+      folds[idx] <- sample(rep_len(1:k, length(idx)))
+    }
+    pred <- numeric(n)
+    for (j in 1:k) {
+      tr <- folds != j
+      pred[!tr] <- predict(lm(f, data = df_clean[tr, ]), newdata = df_clean[!tr, ])
+    }
+    sqrt(mean((y - pred)^2))
+  })
+}
+set.seed(2026)
+cv_all <- sapply(cands, kfold_rmse)
+val_tab$CV <- colMeans(cv_all)
+
+#case-resampling bootstrap
+set.seed(67)
+boot_coef <- t(replicate(1000, coef(lm(formula(m3),
+                 data = df_clean[sample(n, n, replace = TRUE), ]))))
+boot_ci <- apply(boot_coef, 2, quantile, c(0.025, 0.975), na.rm = TRUE)
+ci_cl <- confint(m3)
+
+worst5 <- sort(abs(loo_err), decreasing = TRUE)[1:5]
+worst5_txt <- paste0(names(worst5), " (", sprintf("%+.1f", loo_err[names(worst5)]),
+                     ")", collapse = ", ")
+```
+
+# 2. Model Building and Selection
+
+At first, we regressed life expectancy on `polio`, `diphtheria`, and `adult_mortality` (n = 183), and found that removing `status` created a +4-year positive residual bias for developed countries and that adding `status` back resulted in +6.56 years ($p$ < 0.0001, $R_a^2$ = 0.668, $\text{RSE} = 4.93$ years). We replaced `adult_mortality` with `schooling` because period life expectancy at birth (denoted as $e_0$) is directly calculated from age-specific death rates using a life table, making `adult_mortality`, `infant_deaths`, and `under_five_deaths` just the hidden components of our response rather than independent predictors. Between the two potential socioeconomic replacements (`gdp` and `schooling`), `schooling` has far fewer missing values (n = 173 for `schooling` and n = 155 for `gdp`) and better explanatory potential ($R_a^2$ = 0.67 vs. 0.42 linearly or 0.505 via $\log(\text{gdp})$).
+
+## Sequential Multiple Regression and Partial $F^*$ Tests
+On the common n = 173 sample (`Developing` = 0, `Developed` = 1), an immunization-only model (`polio + diphtheria`) explains only $R_a^2 = 0.149$ ($\sqrt{MSE} = 7.77$ yrs). Adding `schooling` raises $R_a^2$ to $0.666$ and cuts $\sqrt{MSE}$ to $4.87$ years (extra sums of squares $F^* = 264.6$ on (1, 169) df, $p < 0.001$). Adding development status results in our final additive model, referred to below as the final model:
+$$Y_i = \beta_0 + \beta_1\,\text{polio}_i + \beta_2\,\text{diphtheria}_i + \beta_3\,\text{schooling}_i + \beta_4\,\text{Developed}_i + \varepsilon_i, \qquad \varepsilon_i \stackrel{\text{i.i.d.}}{\sim} N(0, \sigma^2).$$
+
+```{r sec2-tests, include=FALSE}
+anova(m0, m1) # adding schooling
+anova(m1, m3) # adding status
+anova(m2, m3) # joint immunization (polio + diphtheria)
+anova(m3, m3_int) # all 3 interactions with status
+anova(m3, m3_sch) # targeted schooling * status interaction
+anova(m3, m_quad) # schooling^2 curvature check
+
+reg_sub <- regsubsets(life_expectancy ~ polio + diphtheria + schooling + status, data = df_clean)
+step_bic <- step(m3_int, direction = "both", k = log(n), trace = 0)
+```
+
+```{r tab-m3-coef}
+# coefficient, 95% CI, and VIF table for  model m3
+sm3 <- summary(m3)$coefficients
+ci3 <- confint(m3)
+v3 <- c(NA, vif(m3))
+
+m3_tbl <- data.frame(
+  Term = c("(Intercept)", "polio", "diphtheria", "schooling", "statusDeveloped"),
+  Est = sm3[, 1],
+  SE = sm3[, 2],
+  t = sm3[, 3],
+  p = sm3[, 4],
+  Low = ci3[, 1],
+  High = ci3[, 2],
+  VIF = v3
+)
+
+kable(
+  m3_tbl,
+  digits = 3,
+  booktabs = TRUE,
+  row.names = FALSE,
+  col.names = c("Term", "Est.", "SE", "t*", "Pr(>|t*|)", "2.5%", "97.5%", "VIF"),
+  caption = "OLS estimates, 95 percent CIs, and VIFs for the final model (n = 173; Rp2 = 0.678, Ra2 = 0.670, sqrt(MSE) = 4.837 years, F* = 88.45 on (4, 168) df, p < 0.001)."
+)
+```
+
+Adding `status` lowers $SSE$ from 4,007.8 to 3,931.2, a borderline improvement ($F^* = 3.28$ on $(1, 168)$ df, $p = 0.072$). Developed countries come out about $+2.15$ years ahead (95% CI $[-0.20, 4.50]$). Replacing `adult_mortality` with `schooling` fits slightly better than our Checkpoint 1 model ($R_a^2 = 0.670$ vs. $0.668$; $\sqrt{MSE} = 4.84$ vs. $4.93$ years) and shrinks the status gap from $+6.56$ to $+2.15$ years, so `schooling` explains over two-thirds of the raw divide. We keep `status` because it speaks directly to our research question.
+
+`polio` and `diphtheria` are highly correlated ($r = 0.80$; variance inflation factors $\text{VIF}_k = 2.80, 2.78$), so they split the signal: `diphtheria` alone looks null ($p = 0.910$) and `polio` is borderline ($p = 0.055$). Dropping both together from the final model (leaving `schooling + status`) is significant ($F^* = 5.14$ on $(2, 168)$ df, $p = 0.0068$), so they matter as a pair.
+
+Letting all three slopes vary by status (the full-interaction model) doesn't help ($F^* = 1.76$ on $(3, 165)$ df, $p = 0.157$) and more than doubles $\text{PRESS}_p$ (4,255 $\to$ 10,072) because of Iceland's leverage. Adding only a `schooling * status` interaction to the final model (the schooling-interaction model) does help ($F^* = 4.70$ on $(1, 167)$ df, $p = 0.032$): the schooling slope is $+2.16$ years for developing countries vs. $+0.93$ for developed ones, consistent with diminishing returns to schooling at higher levels of development. A `schooling^2` term isn't needed ($F^* = 0.30$, $p = 0.585$).
+
+## Model Selection and Justification
+
+```{r tab-selection}
+# model selection comparison on n = 173 
+full_s2 <- summary(m3_int)$sigma^2
+
+sec2_cands <- list(
+  "Immunization only (polio + diphtheria)" = m0,
+  "Polio + diphtheria + schooling" = m1,
+  "Schooling + status" = m2,
+  "Final model without diphtheria" = m3a,
+  "Final model (polio + diphtheria + schooling + status)" = m3,
+  "Final model + schooling x status" = m3_sch,
+  "Full interaction (all predictors x status)" = m3_int,
+  "Final model + schooling squared" = m_quad
+)
+
+sel_rows <- lapply(names(sec2_cands), function(nm) {
+  mod <- sec2_cands[[nm]]
+  pk <- length(coef(mod))
+  press_val <- calc_press(mod)
+  data.frame(
+    Model = nm,
+    p = pk,
+    Ra2 = summary(mod)$adj.r.squared,
+    s = summary(mod)$sigma,
+    Cp = sum(resid(mod)^2) / full_s2 - (n - 2 * pk),
+    AICp = AIC(mod),
+    BICp = BIC(mod),
+    PRESSp = press_val,
+    LOOCV = sqrt(press_val / n),
+    CV10 = calc_cv10(formula(mod))
+  )
+})
+sel_tbl <- do.call(rbind, sel_rows)
+
+kable(
+  sel_tbl,
+  digits = c(0, 0, 3, 2, 2, 1, 1, 0, 2, 2),
+  booktabs = TRUE,
+  row.names = FALSE,
+  col.names = c("Model", "p", "Ra2", "sqrt(MSE)", "Cp", "AICp", "BICp", "PRESSp", "LOOCV", "10-fold CV"),
+  caption = "Model selection comparison on n = 173 (Cp benchmarked against the full-interaction model; LOOCV = sqrt(PRESSp/n))."
+)
+```
+
+Exhaustive search (`regsubsets`) and `step()` under $\text{BIC}_p$ both prefer dropping `diphtheria`, while $R_{a,p}^2$, $C_p$, and $\text{AIC}_p$ mildly prefer the schooling-interaction model. We keep the final model as our explanatory model because it directly estimates every predictor in our research question without selecting variables after looking at the data. It nearly ties the model without diphtheria and the schooling-interaction model on LOOCV ($4.96$ vs. $4.90$ to $4.91$ years), has all $\text{VIF}_k < 2.80$, and gives valid OLS confidence intervals instead of the biased estimates from Ridge/LASSO shrinkage.
+
+\FloatBarrier
+
+# 3. Diagnostics, Remedies, and Validation
+
+We now evaluate model assumptions, multicollinearity, influential observations, remedial alternatives, and out-of-sample predictive accuracy for the final model ($n = 173$, $R_a^2 = 0.670$, $\sqrt{MSE} = 4.84$ years).
+
+## Model Assumptions
+```{r fig-line, fig.width=10.5, fig.height=4.2, fig.cap="Residual diagnostics for the final model (n = 173). Red curves are loess smooths."}
+dg <- data.frame(
+  fit = fit,
+  e = e,
+  ti = ti,
+  sl = sqrt(abs(rstandard(m3))),
+  region = df_clean$region_short,
+  status = df_clean$status_plot
+)
+
+g1 <- ggplot(dg, aes(x = fit, y = e)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_point(alpha = 0.65, size = 1.1, color = "grey30") +
+  geom_smooth(method = "loess", se = FALSE, color = "firebrick", linewidth = 0.7) +
+  labs(title = "(a) Residuals vs fitted", x = "Fitted (yrs)", y = "Residual")
+
+g2 <- ggplot(dg, aes(sample = ti)) +
+  stat_qq(size = 1.0, alpha = 0.7) +
+  stat_qq_line(color = "firebrick", linewidth = 0.7) +
+  labs(title = "(b) Normal Q-Q (studentized)", x = "Theoretical", y = "Studentized resid.")
+
+g3 <- ggplot(dg, aes(x = e)) +
+  geom_histogram(bins = 20, fill = "grey75", color = "white") +
+  labs(title = "(c) Residual histogram", x = "Residual (yrs)", y = "Count")
+
+g4 <- ggplot(dg, aes(x = fit, y = sl)) +
+  geom_point(alpha = 0.65, size = 1.1, color = "grey30") +
+  geom_smooth(method = "loess", se = FALSE, color = "firebrick", linewidth = 0.7) +
+  labs(title = "(d) Scale-location", x = "Fitted (yrs)", y = expression(sqrt(abs("Std. resid."))))
+
+g5 <- ggplot(dg, aes(x = region, y = e)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_boxplot(fill = "grey85", outlier.size = 1) +
+  labs(title = "(e) Residuals by region", x = NULL, y = "Residual")
+
+g6 <- ggplot(dg, aes(x = status, y = e, fill = status)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_boxplot(alpha = 0.75, outlier.size = 1) +
+  scale_fill_manual(values = cols) +
+  labs(title = "(f) Residuals by status", x = NULL, y = "Residual") +
+  theme(legend.position = "none")
+
+grid.arrange(g1, g2, g3, g4, g5, g6, ncol = 3)
+```
+
+```{r fig-cr-wls, fig.width=10.5, fig.height=2.65, fig.cap="Partial residual plots for the numerical predictors (left 3 panels) and weighted least squares (WLS) weighted residuals vs. fitted values (right)."}
+# partial residual plots and WLS weighted residuals
+pr_df <- data.frame(
+  polio = df_clean$polio,
+  diphtheria = df_clean$diphtheria,
+  schooling = df_clean$schooling,
+  pr_polio = e + coef(m3)["polio"] * df_clean$polio,
+  pr_diph = e + coef(m3)["diphtheria"] * df_clean$diphtheria,
+  pr_school = e + coef(m3)["schooling"] * df_clean$schooling,
+  wls_fit = fitted(m3_wls),
+  wls_res = wr,
+  status = df_clean$status_plot
+)
+
+g_pr1 <- ggplot(pr_df, aes(x = polio, y = pr_polio)) +
+  geom_point(alpha = 0.6, size = 1.0, color = "grey30") +
+  geom_smooth(method = "lm", se = FALSE, color = "steelblue", linetype = "dashed", linewidth = 0.65) +
+  geom_smooth(method = "loess", se = FALSE, color = "firebrick", linewidth = 0.65) +
+  labs(title = "Partial: Polio", x = "Polio (%)", y = "Partial resid.")
+
+g_pr2 <- ggplot(pr_df, aes(x = diphtheria, y = pr_diph)) +
+  geom_point(alpha = 0.6, size = 1.0, color = "grey30") +
+  geom_smooth(method = "lm", se = FALSE, color = "steelblue", linetype = "dashed", linewidth = 0.65) +
+  geom_smooth(method = "loess", se = FALSE, color = "firebrick", linewidth = 0.65) +
+  labs(title = "Partial: Diphtheria", x = "Diphtheria (%)", y = "Partial resid.")
+
+g_pr3 <- ggplot(pr_df, aes(x = schooling, y = pr_school)) +
+  geom_point(alpha = 0.6, size = 1.0, color = "grey30") +
+  geom_smooth(method = "lm", se = FALSE, color = "steelblue", linetype = "dashed", linewidth = 0.65) +
+  geom_smooth(method = "loess", se = FALSE, color = "firebrick", linewidth = 0.65) +
+  labs(title = "Partial: Schooling", x = "Schooling (yrs)", y = "Partial resid.")
+
+g_wls <- ggplot(pr_df, aes(x = wls_fit, y = wls_res, color = status)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_point(alpha = 0.75, size = 1.1) +
+  geom_smooth(aes(group = 1), method = "loess", se = FALSE, color = "black", linewidth = 0.65) +
+  scale_color_manual(values = cols) +
+  theme(legend.position = "none") +
+  labs(title = "WLS weighted resid.", x = "Fitted (yrs)", y = expression(sqrt(w[i]) * e[i]))
+
+grid.arrange(g_pr1, g_pr2, g_pr3, g_wls, ncol = 4)
+```
+
+In terms of linearity, the residuals against the fitted values (Figure 2a) show no clear trend: the mean residual is -0.70, 0.92 and -0.22 years in the lower, middle and upper thirds of the fitted values. The partial residual plots (Figure 3, left panels; plotting $e_i + \hat{\beta}_k X_{ik}$ against $X_{ik}$ to check marginal linearity in each predictor controlling for the others) are close to straight lines, and squared terms are not needed for schooling (p = `r round(anova(m3, m_quad)$"Pr(>F)"[2], 3)`) or diphtheria (p = 0.078). A squared polio term is significant (p = 0.0023), but only because of the 7 countries with coverage below 20%. Without them it is not (p = 0.063). Letting all three slopes differ by status does not improve the fit ($F(3, 165)=$ 1.76, p = 0.157); as noted in Section 2, testing `schooling * status` alone is significant ($F^* = 4.70, p = 0.032$), though the full interaction model degrades out-of-sample accuracy, so the additive model is retained.
+
+As for independence, the Durbin-Watson statistic (which tests lag-1 residual autocorrelation across row order) is 2.24 (p = 0.943), but countries have no natural order, so this test says little. However, when we grouped countries into the seven World Bank regions (assigned from country names with `countrycode()`), region explains 24% of the residual variance ($F(6, 166)=$ 8.75, p < 0.0001), and Figure 2e shows that our model over- or under-predicts whole regions together, Sub-Saharan Africa most of all. This is the main violation of the assumptions, and the Remedial Measures subsection below assesses how much it matters. By status (Figure 2f), the residuals are now centered near zero in both groups with similar spread (SD 4.85 for developing and 4.52 for developed countries), confirming that including `status` eliminated Checkpoint 1's $+4$-year group bias and shifted the remaining omitted-variable structure to geographic region.
+
+Regarding normality, the Q-Q plot (Figure 2b) follows the line in the middle: 71.1% of residuals lie within one residual standard error and 96.5% within two, against 68% and 95% under normality. The departure is in the lower tail, where Sierra Leone ($t_i=$ -3.47) and Angola (-3.32) fall well below the line. This gives a left skew (skewness -0.64, Figure 2c), and the Shapiro-Wilk test rejects normality (p = 0.0015). With $n=$ 173 the $t$ tests are fairly robust to this, and the bootstrap in the Validation subsection confirms it.
+
+For equal variance, neither the Breusch-Pagan test (which regresses squared residuals on the predictors to test linear heteroscedasticity; p = 0.143) nor the Brown-Forsythe test by status (p = 0.790) finds non-constant variance. However, the spread is larger at low fitted values (residual SD 5.7 years in the lowest third, against 4.1 and 4.3; Figure 2d), and a Brown-Forsythe test detects this difference both across thirds of the fitted values (p = 0.043) and at the median split ($t_{BF} = `r round(sqrt(bf_ols$"F value"[1]), 2)`$, p = `r round(bf_ols$"Pr(>F)"[1], 4)`). To remedy it, we fitted weighted least squares (WLS) with weights $w_i=1/\hat\sigma_i^2$, where $\hat\sigma_i$ comes from regressing $|e_i|$ on the fitted values ($\hat\sigma_i=$ 7.19 - 0.047 $\hat Y_i$). The weighted residuals $\sqrt{w_i}\,e_i$ (Figure 3, right panel) no longer show unequal spread (Brown-Forsythe p = 0.142 across thirds; $t_{BF} = `r round(sqrt(bf_wls$"F value"[1]), 2)`$, p = `r round(bf_wls$"Pr(>F)"[1], 3)` at the median split). The schooling coefficient is unchanged (2.05, against 2.04), while the status effect falls slightly, from 2.15 to 1.91, and stays borderline. Since the weighting does not change the conclusions, we kept ordinary least squares for its simpler interpretation, and we note that the status effect is somewhat sensitive to how the low-life-expectancy countries are weighted.
+
+## Multicollinearity
+
+The variance inflation factors (VIF) are polio 2.80, diphtheria 2.78, schooling 1.59, status 1.46, all well below 10. Polio and diphtheria coverage are strongly correlated ($r=$ 0.80), which makes their separate effects hard to distinguish and explains why neither is individually significant. Because $\text{VIF}_k = 1/(1 - R_k^2)$ stays well below 10, multicollinearity does not destabilize the overall model, and jointly polio and diphtheria remain significant ($F^* = 5.14, p = 0.0068$).
+
+## Outliers and Influential Points
+
+```{r fig-infl, fig.width=6.2, fig.height=2.6, fig.cap="Studentized deleted residuals against leverage (red: Bonferroni limits; blue: 2p/n; size: Cook's D; countries with D > 4/n labelled)."}
+infl_df <- data.frame(
+  country = names(ti),
+  h = hii,
+  t = ti,
+  cook = cd
+)
+infl_df$lab <- ifelse(infl_df$cook > cook_cut, infl_df$country, "")
+infl_df$hj <- ifelse(infl_df$country %in% c("Lesotho", "Dominican Republic"), 1.05, 0.5)
+infl_df$vj <- ifelse(infl_df$country == "Sierra Leone", 1.35, -0.75)
+
+ggplot(infl_df, aes(x = h, y = t)) +
+  geom_hline(yintercept = c(-bonf, bonf), colour = "firebrick", linetype = "dashed") +
+  geom_vline(xintercept = lev_cut, colour = "steelblue", linetype = "dashed") +
+  geom_point(aes(size = cook), colour = "grey30", alpha = 0.7) +
+  geom_text(data = subset(infl_df, lab != ""),
+            aes(label = lab, hjust = hj, vjust = vj), size = 2.4) +
+  scale_size_area(max_size = 4, name = "Cook's D") +
+  expand_limits(x = 0.265, y = c(-4.0, 4.0)) +
+  labs(x = expression("Leverage " * h[ii]), y = expression(t[i]))
+```
+
+The Bonferroni critical value for outlying $Y$ values is $t(1-0.05/2n;\,n-p-1)=$ 3.70. No country exceeds it, not even Sierra Leone or Angola, so there are no formal outliers. For leverage, 14 countries have $h_{ii}>2p/n=$ 0.058, and 7 of them report polio coverage below 20%. Coverage this low is implausible for several of them and may be a data error, but we kept them because we could not verify it.
+
+For influence, 9 countries have Cook's distance above $4/n=$ 0.023. The largest is Lesotho ($D=$ 0.42), well below 1 and below the $F(0.50;\, 5, 168) = 0.874$ benchmark. 9 countries exceed the DFFITS cutoff $2\sqrt{p/n}=$ 0.34. For DFBETAS, 13 countries exceed $2/\sqrt n=$ 0.152 for schooling and 12 for status, but the largest value for either coefficient is 0.48, so no single country moves these coefficients by a full standard error. Removing all 9 Cook-flagged countries changes no coefficient by more than about half a standard error (Table 4). While these countries add unexplained variation, it does not affect the conclusions much.
+
+```{r tab-sens}
+kable(sens, digits = c(3, 3, 3, 2), booktabs = TRUE,
+      col.names = c("All countries", paste("Without", length(infl)),
+                    "Change", "Change in SEs"),
+      caption = "Coefficients of the final model with and without the countries with Cook's $D>4/n$.")
+```
+
+## Remedial Measures
+
+To address the left skew, we tried a Box-Cox transformation. The profile gives $\hat\lambda=$ 2.41 with a 95% interval of (1.56, 3.28), which excludes $\lambda=1$. Refitting with $y^2$ and $y^{\hat\lambda}$ improves the residual shape but slightly worsens the predictions once converted back to years (Table 5). On the squared scale, the schooling effect is about 1.99 years per year of schooling at the mean life expectancy, essentially unchanged. Status goes from borderline (p = 0.072) to p = 0.016, so we call the status effect suggestive. The case for transforming also depends on a few countries: without the four largest shortfalls (Sierra Leone, Angola, Lesotho, Swaziland), the interval becomes (0.81, 2.71). We therefore kept the original, interpretable scale.
+
+```{r tab-bc}
+kable(bc_tab, digits = c(4, 2, 3, 0, 2), escape = FALSE, booktabs = TRUE,
+      col.names = c("Shapiro p", "Skewness", "BP p", "N Cook", "LOOCV RMSE"),
+      caption = "Diagnostics for the final model on three response scales. LOOCV RMSE is in years.")
+```
+
+The squared polio term gives the lowest AIC (Table 6), but it depends on the 7 low-coverage countries, so we left it out.
+
+Adding region as a predictor improves the fit (partial $F(6, 162)=$ 14.7, p < 0.0001; $R^2_a$ rises from 0.670 to 0.778) and changes the estimates. The schooling coefficient falls from 2.04 to 1.29 (p < 0.0001), the status effect rises from 2.15 to 3.19 (p = 0.0042), polio moves from 0.057 to 0.061 (p = 0.013), and diphtheria stays near zero (-0.015). Part of the schooling association therefore reflects differences between regions. Cluster-robust standard errors by region (which allow arbitrary residual correlation within each World Bank region while assuming independence across regions) are close to the classical ones: 0.164 versus 0.160 for schooling, and 1.19 versus 1.19 for status. Seven clusters is too few for these to be precise. We kept our model because the research question concerns immunization, schooling and status, and we report region as the main limitation.
+
+Using the `hiv_aids` variable already in the dataset, adding `log(hiv_aids)` to the final model ($n = 173$) raises $R_a^2$ from 0.670 to `r round(summary(m7_hiv)$adj.r.squared, 3)`, lowers $\sqrt{MSE}$ to `r round(summary(m7_hiv)$sigma, 2)` years, shrinks Sub-Saharan Africa's median residual from $-3.85$ to $-0.79$ years, and brings the Shapiro-Wilk test to $p = `r round(shapiro.test(resid(m7_hiv))$p.value, 3)`$. This suggests that omitted epidemic burden accounts for much of the regional residual clustering.
+
+## Validation
+
+```{r tab-val}
+val_disp <- val_tab
+val_disp$Model[rownames(val_tab) == "E"] <- "Final model"
+val_disp$Model[rownames(val_tab) == "D"] <- "Final model without diphtheria"
+val_disp$Model[rownames(val_tab) == "F"] <- "Final model + polio squared"
+val_disp$Model[rownames(val_tab) == "G"] <- "Final model with all status interactions"
+
+kable(
+  val_disp,
+  digits = c(0, 3, 1, 1, 2, 2),
+  row.names = FALSE,
+  booktabs = TRUE,
+  col.names = c("Model", "$R^2_a$", "$\\Delta$AIC", "$\\Delta$BIC", "LOOCV", "10-fold CV"),
+  escape = FALSE,
+  caption = "Validation comparison of candidate models on n = 173, extending Table 3 with a polio-squared model and 100-repetition status-stratified 10-fold CV. $\\Delta$AIC and $\\Delta$BIC are differences from the best model; LOOCV ($\\sqrt{\\text{PRESS}_p/n}$) and 10-fold CV are in years."
+)
+```
+
+```{r fig-loocv, fig.width=5.5, fig.height=2.9, fig.cap="Observed vs. leave-one-out predicted life expectancy for the final model (dashed line: y = x)."}
+loocv_df <- data.frame(
+  obs = df_clean$life_expectancy,
+  pred = df_clean$life_expectancy - resid(m3) / (1 - hatvalues(m3)),
+  status = df_clean$status_plot
+)
+
+ggplot(loocv_df, aes(x = pred, y = obs, color = status)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  geom_point(alpha = 0.75, size = 1.4) +
+  scale_color_manual(values = cols, name = "Development Status") +
+  labs(x = "LOOCV predicted life expectancy (years)",
+       y = "Observed life expectancy (years)") +
+  theme(legend.position = "bottom")
+```
+
+The leave-one-out RMSE ($\sqrt{\text{PRESS}_p/n}$) of our model is 4.96 years, close to its residual standard error of 4.84. Its predicted $R^2$ is 0.65, against $R^2_a = 0.67$, so the model is not overfitted. Repeated 10-fold cross-validation agrees (RMSE 4.97 years, SD 0.04 across 100 repetitions). Table 6 shows that schooling provides most of the predictive power (removing it raises the error to 6.94 years). The model without diphtheria and the polio-squared model predict only marginally better than the final model. The interaction model predicts worst, because a few developed countries have very high leverage on its slopes. Predicting each region from the other six (leave-one-region-out CV, holding out one entire region at a time to test geographic generalization) raises the RMSE to 5.72 years, mostly because of Sub-Saharan Africa (RMSE 8.67; on average 7.0 years below prediction). The worst predictions are Sierra Leone ($-16.4$), Angola ($-15.7$), Lesotho ($-14.2$), Panama ($+11.9$), and Swaziland ($-10.8$). A case-resampling bootstrap (resampling $n = 173$ countries with replacement 1,000 times and taking the 2.5th and 97.5th percentiles) gives 95% intervals of $(1.70, 2.42)$ for schooling and $(0.03, 4.31)$ for status. These are close to the classical $(1.73, 2.36)$ and $(-0.19, 4.50)$, so the non-normality does not change the conclusions.
+
+## Diagnostics Summary
+
+Linearity and multicollinearity are satisfied. The spread is mildly larger at low fitted values, but weighted least squares removes this without changing the conclusions, and normality fails only mildly in the lower tail. There are no Bonferroni outliers, and the influential countries do not change the conclusions. The main limitation is regional clustering: the schooling coefficient partly reflects between-region differences, and the model is least accurate for Sub-Saharan Africa. A Box-Cox transformation and a squared polio term were checked and rejected. Out of sample, our model predicts life expectancy to within about 5 years.
+
+# 4. Discussion, Interpretation, and Limitations
+
+Holding all other predictors in the final model fixed, each additional year of expected schooling is associated with $2.04$ more years of life expectancy ($\hat{\beta}_3 = 2.043$, 95% CI $[1.728, 2.358]$, $p < 0.001$). This slope flattens from $+2.16$ years per year in developing countries to $+0.93$ in developed countries in the schooling-interaction model. For immunization, a 10 percentage point increase in polio coverage corresponds to $+0.57$ years ($\hat{\beta}_1 = 0.057$, 95% CI $[-0.001, 0.114]$, $p = 0.055$). Diphtheria adds no unique effect ($\hat{\beta}_2 = 0.003$, $p = 0.910$) because it correlates strongly with polio ($r = 0.80$), but the two vaccines remain jointly significant ($F^* = 5.14$, $p = 0.0068$). Developed nations average $2.15$ more years than developing nations with the same immunization and schooling ($\hat{\beta}_4 = 2.151$, 95% CI $[-0.195, 4.496]$, $p = 0.072$). The intercept ($\hat{\beta}_0 = 39.892$) extrapolates to 0% coverage and 0 years of schooling, and the minimum observed schooling is 4.9 years, so we do not interpret it directly.
+
+Together, immunization coverage, schooling, and development status explain 67.0% of the cross-country variation in 2014 life expectancy ($R_a^2 = 0.670$, $\sqrt{MSE} = 4.84$ years, LOOCV RMSE $= 4.96$ years). Schooling is the dominant predictor and accounts for most of the raw development gap. Immunization adds modest joint explanatory power, mainly through polio. Development status contributes a modest intercept shift, along with a flatter schooling slope among developed countries.
+
+This analysis has several limitations. It is an observational cross-section, so the associations are not causal and unmeasured confounders remain. National averages cannot be applied directly to individual lifespans. Ten countries are missing schooling (including the USA, UK, Somalia, and DRC), and the dataset contains several implausibly low immunization entries below 20%, though Cook's $D_i$ sensitivity checks show stable slopes (changes $\le 0.53$ SEs). Finally, the systematic negative residuals in Sub-Saharan Africa likely reflect omitted epidemic mortality (`hiv_aids`).
+
+
+# References {-}
+(1) Rajarshi, K. (2018). *Life Expectancy (WHO)* [Data set, compiled from WHO Global Health Observatory and United Nations; 2014 subset `life_expectancy_2014.csv`]. Kaggle. https://www.kaggle.com/datasets/kumarajarshi/life-expectancy-who
+
+# Contribution Statement {-}
+All four members agreed on the research question, cleaned dataset, and final model. The work was distributed equally, roughly as follows: Nethanel Reta (Section 1), Igor Zakhidov (Section 2 and formatting), and Elena Osipyan and Debmita Majumdar (Sections 3 and 4).
